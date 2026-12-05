@@ -41,7 +41,37 @@ def med(values):
     return 0.5 * (ordered[half - 1] + ordered[half])
 
 
-def floor_level(logs):
+def _split_ok(logs, times, threshold, gap):
+    """Whether a low/high split at threshold is a real inactive floor.
+
+    A genuine floor is either time-interleaved with the active readings
+    (floor blocks sit among active readings, before and after), or the
+    jump is far larger than any plausible step (>= 0.70 in log10: the
+    dev examples show floor gaps 0.73-1.95 and steps 0.09-0.57).
+    A clean time-prefix/suffix split with a modest gap is a pre-change
+    baseline, not a floor: splitting there would delete the baseline
+    and hide a step entirely.
+    """
+    if times is None:
+        return True
+    below_t = sorted(t for t, y in zip(times, logs) if y < threshold)
+    above_t = sorted(t for t, y in zip(times, logs) if y >= threshold)
+    if not below_t or not above_t:
+        return False
+    # Time ranges overlap (quantiles, so a stray glitch cannot fake it):
+    # floor blocks sit among active readings, while a pre-change baseline
+    # occupies a strict time-prefix and the post-change level a suffix.
+    if len(below_t) >= 3 and len(above_t) >= 3:
+        b10 = below_t[len(below_t) // 10]
+        b90 = below_t[(9 * len(below_t)) // 10]
+        a10 = above_t[len(above_t) // 10]
+        a90 = above_t[(9 * len(above_t)) // 10]
+        if a10 < b90 and a90 > b10:
+            return True
+    return gap >= 0.70
+
+
+def floor_level(logs, times=None):
     """Log10 threshold separating low inactive floor readings from active ones.
 
     Walks the sorted log-values upward from the minimum and splits at the
@@ -71,11 +101,14 @@ def floor_level(logs):
         above = total - (idx + 1)
         if above < 3 and gap < 1.0:
             continue
-        return 0.5 * (ordered[idx] + ordered[idx + 1])
-    return _hist_floor(logs)
+        thr = 0.5 * (ordered[idx] + ordered[idx + 1])
+        if not _split_ok(logs, times, thr, gap):
+            continue
+        return thr
+    return _hist_floor(logs, times)
 
 
-def _hist_floor(logs):
+def _hist_floor(logs, times=None):
     """Histogram fallback for floor_level.
 
     Used when the sorted values bridge the floor/active gap with a few
@@ -125,13 +158,15 @@ def _hist_floor(logs):
     above = sum(1 for value in logs if value > threshold)
     if above < 5 and (second - first) * width < 1.0:
         return None
+    if not _split_ok(logs, times, threshold, (second - first) * width):
+        return None
     return threshold
 
 
 def classify(times, values):
     total = len(times)
     logs = [math.log10(v) if v > 0 else -9.0 for v in values]
-    floor = floor_level(logs)
+    floor = floor_level(logs, times)
     if floor is None:
         active = list(range(total))
     else:
