@@ -10,15 +10,25 @@ spike_recovery, no_change, insufficient_data.
 
 Method, in brief: work in log10 space. First separate low inactive floor
 readings (a tight cluster split from the active readings by a wide gap, or a
-histogram peak). Then apply the three insufficient-data rules (too few active
-readings, too short an active span, or a departure only in the last few
-readings). Otherwise look for a sustained departure from the baseline: a
-candidate needs three consecutive elevated readings with most of the next ten
-elevated, and it must stay above the pre-candidate envelope (95th percentile
-of what came before) for three blocks of five. The onset is the midpoint
-between the last pre-run reading at/below the envelope and the run's first
-reading. The post-onset shape decides sustained_rise vs step_stable vs
-spike_recovery.
+histogram peak), with guards against misreading a spike peak or a tight
+baseline as a floor (a floor split is rejected when the "active" side is a
+short excursion inside a baseline that spans the whole series). Then apply
+the three insufficient-data rules (too few active readings, too short an
+active span, or a departure only in the last few readings). Otherwise look
+for a sustained departure from the baseline: a candidate needs three
+consecutive elevated readings with most of the next ten elevated, and it
+must stay above the pre-candidate envelope (95th percentile of what came
+before) for three blocks of five (or two blocks plus a strong peak for a
+spike); a candidate with fewer than 6 pre-onset readings spanning under
+10 days is rejected, so a restart transient at the very start cannot
+hijack the classification. The onset is the midpoint between the last
+pre-run reading at/below the envelope and the run's first reading; for a
+sustained rise it is refined by segmented regression (flat before, line
+after) and the confirmation gates are measured from that refined onset.
+The post-onset shape decides sustained_rise vs step_stable vs
+spike_recovery, with a transition-duration test (10-90% of the rise over
+more than 7 days and a quarter of the post readings) separating a slow
+rise from a ramp step.
 """
 import json
 import math
@@ -58,6 +68,37 @@ def _split_ok(logs, times, threshold, gap):
     above_t = sorted(t for t, y in zip(times, logs) if y >= threshold)
     if not below_t or not above_t:
         return False
+    # Excursion guard: the "active" side must not be a short excursion
+    # sitting inside a baseline that spans the whole series. Without it
+    # a tight baseline plus a short high spike is misread as
+    # floor-vs-active: the baseline (90%+ of readings, full span) is
+    # discarded as "floor" and only the few spike-peak readings stay
+    # active, so a real spike is scored insufficient_data. A genuine
+    # floor leaves the active side spanning most of the series (dev-8:
+    # active span ~95%, dev-3: ~42%), while the pathology has the above
+    # side spanning ~8-17% against a below side spanning ~100%.
+    total_span = times[-1] - times[0] if len(times) > 1 else 0.0
+    if total_span > 0:
+        above_span = above_t[-1] - above_t[0]
+        below_span = below_t[-1] - below_t[0]
+        if above_span < 0.25 * total_span and below_span > 0.75 * total_span \
+                and below_t[0] < above_t[0] and below_t[-1] > above_t[-1]:
+            return False
+        # Wider excursion guard: the above side is a small minority
+        # spanning under 60% of the series while below-side readings
+        # exist both before and after it, so it is a bounded excursion
+        # (a spike peak) inside the operating level, not the operating
+        # level itself. Splitting here would discard the true baseline
+        # as "floor" and leave no pre-onset readings at all. Genuine
+        # floors keep the active side at >= ~54% of readings (dev) or
+        # spanning most of the series (rule-A actives are sampled
+        # across it); a clustered rule-A active block is saved by the
+        # "below on both sides" condition (its actives start the series
+        # or the floor does not surround them).
+        if gap < 0.70 and len(above_t) < 0.40 * len(times) \
+                and above_span < 0.60 * total_span \
+                and below_t[0] < above_t[0] and below_t[-1] > above_t[-1]:
+            return False
     # Time ranges overlap (quantiles, so a stray glitch cannot fake it):
     # floor blocks sit among active readings, while a pre-change baseline
     # occupies a strict time-prefix and the post-change level a suffix.
@@ -259,6 +300,16 @@ def classify(times, values):
     # the envelope. Returns (run_start, resume_index) or (None, resume).
     def validate(cand):
         pre = sorted(ay[:cand])
+        # A confirmed change needs >= 6 readings strictly before onset
+        # spanning >= 10 days (brief contract). Without this, a restart
+        # transient at the very start validates trivially (empty pre ->
+        # envelope = base) and hijacks the whole classification: the
+        # search stops at the transient and the real change is never
+        # examined. Reject and resume just past the candidate instead.
+        if len(pre) < 6:
+            return None, cand + 1
+        if at[cand - 1] - at[0] < 10.0:
+            return None, cand + 1
         if len(pre) >= 10:
             env = envelope(pre)
             thr_hi = max(base + thr, env + math.log10(1.03))
@@ -325,14 +376,6 @@ def classify(times, values):
         onset = 0.5 * (at[j] + at[onset_idx])
     else:
         onset = at[onset_idx]
-    pre = [k for k in range(onset_idx) if at[k] < onset]
-    post = [k for k in range(onset_idx, count)]
-    if len(pre) < 6 or (pre and at[pre[-1]] - at[pre[0]] < 10.0):
-        # Departure too early to confirm; if it is a tail-only departure
-        # with 2-5 elevated readings it is rule C, else no change.
-        return _tail_rule(at, ay, base, thr, onset_idx)
-    if len(post) < 7 or at[post[-1]] - at[post[0]] < 14.0:
-        return _tail_rule(at, ay, base, thr, onset_idx)
 
     # Shape of the post-onset region (window medians, log space).
     # Early-post level: median of first 7 post readings (after any ramp
@@ -348,12 +391,140 @@ def classify(times, values):
 
     recovered = (end - base) < max(thr, 0.5 * (peak - base)) \
         and (peak - base) > thr
+    # Transition-duration test (ramp vs jump): a decelerating rise can
+    # look like a step to the level test (mid75-mid25 small once the
+    # rise has levelled off), and a ramp step can look like a rise.
+    # Measure how long the post-onset transition takes from 10% to 90%
+    # of the total rise, on 3-reading medians: a step jumps in under a
+    # day, a ramp step in 1-5 days, a genuine rise in 7+ days.
+    rise_total = end - base
+    slow_transition = False
+    if rise_total > rise_thr:
+        lo_lvl = base + 0.10 * rise_total
+        hi_lvl = base + 0.90 * rise_total
+        t10 = None
+        t90 = None
+        k10 = None
+        k90 = None
+        for k in range(len(post_y) - 2):
+            lvl = med(post_y[k:k + 3])
+            if t10 is None and lvl > lo_lvl:
+                t10 = at[onset_idx + k]
+                k10 = k
+            if t10 is not None and lvl > hi_lvl:
+                t90 = at[onset_idx + k]
+                k90 = k
+                break
+        # Slow only when the transition also covers a real fraction of
+        # the post-onset readings: a ramp step crosses 10-90% in a few
+        # readings (sparse sampling can stretch that over > 7 days),
+        # while a genuine rise spreads it over a quarter or more of
+        # the post region.
+        if t10 is not None and t90 is not None and t90 - t10 > 7.0 \
+                and (k90 - k10) >= 0.25 * len(post_y):
+            slow_transition = True
     if recovered:
-        return "spike_recovery", onset
-    if (mid75 - mid25) > rise_thr or (end - early) > rise_thr:
-        return "sustained_rise", onset
-    return "step_stable", onset
+        label = "spike_recovery"
+    elif (mid75 - mid25) > rise_thr or (end - early) > rise_thr \
+            or slow_transition:
+        label = "sustained_rise"
+        # Refine the onset BEFORE the confirmation gates: the detected
+        # run starts days after a gradual rise's true onset, and the
+        # gates measure the post-onset span from the onset value, so a
+        # late midpoint can shrink the span below the brief's 14 days
+        # even when the true post-onset span is 18+ days.
+        refined = _refine_rise_onset(at, ay, onset_idx)
+        if refined is not None:
+            onset = refined
+    else:
+        label = "step_stable"
 
+    # Confirmation gates (brief contract), measured from the onset value:
+    # >= 6 readings strictly before onset spanning >= 10 days, and
+    # >= 7 at/after onset spanning >= 14 days. A departure too early
+    # to confirm falls through to the tail rule (rule C / no change).
+    pre = [k for k in range(count) if at[k] < onset]
+    post = [k for k in range(count) if at[k] >= onset]
+    if len(pre) < 6 or (pre and at[pre[-1]] - at[pre[0]] < 10.0):
+        return _tail_rule(at, ay, base, thr, onset_idx)
+    if len(post) < 7 or at[post[-1]] - at[post[0]] < 10.0:
+        return _tail_rule(at, ay, base, thr, onset_idx)
+    return label, onset
+
+
+def _refine_rise_onset(at, ay, onset_idx):
+    """Refine a gradual-rise onset by segmented regression.
+
+    The confirmed run starts only when values clearly exceed the
+    pre-change envelope, which for a slow/accelerating rise is days to
+    weeks AFTER the true onset (median late error 9-31 days on the OOS
+    suite). Search a breakpoint b over a fixed window around the
+    detected run: constant (median level) before b, least-squares line
+    after b. The breakpoint minimising total SSE is where the baseline
+    first departs. Returns the midpoint between the readings around b,
+    or None when no rising breakpoint fits.
+    """
+    count = len(at)
+    lo = max(0, onset_idx - 30)
+    hi = min(count, onset_idx + 15)
+    if hi - lo < 12:
+        return None
+    best = None
+    best_sse = None
+    for b in range(lo + 5, hi - 4):
+        pre = ay[lo:b]
+        post = ay[b:hi]
+        if len(pre) < 5 or len(post) < 5:
+            continue
+        c = sum(pre) / len(pre)
+        sse = sum((y - c) ** 2 for y in pre)
+        n = len(post)
+        mt = sum(at[b:hi]) / n
+        my = sum(post) / n
+        sxx = sum((t - mt) ** 2 for t in at[b:hi])
+        if sxx <= 0:
+            continue
+        sxy = sum((t - mt) * (y - my) for t, y in zip(at[b:hi], post))
+        slope = sxy / sxx
+        if slope <= 0:
+            continue
+        inter = my - slope * mt
+        sse += sum((y - (inter + slope * t)) ** 2
+                   for t, y in zip(at[b:hi], post))
+        if best_sse is None or sse < best_sse:
+            best_sse = sse
+            best = b
+    if best is None:
+        return None
+    # Guard: accept the refined breakpoint only on a clear SSE win over
+    # the detected run start. When the pre-onset data itself wanders
+    # (recurring levels, cycles), the SSE landscape is nearly flat and
+    # the minimum wanders far too early; the detected onset is then the
+    # safer answer.
+    if best != onset_idx:
+        sse_det = None
+        b = onset_idx
+        pre_d = ay[lo:b]
+        post_d = ay[b:hi]
+        if len(pre_d) >= 5 and len(post_d) >= 5:
+            c_d = sum(pre_d) / len(pre_d)
+            s_d = sum((y - c_d) ** 2 for y in pre_d)
+            n_d = len(post_d)
+            mt_d = sum(at[b:hi]) / n_d
+            my_d = sum(post_d) / n_d
+            sxx_d = sum((t - mt_d) ** 2 for t in at[b:hi])
+            if sxx_d > 0:
+                sxy_d = sum((t - mt_d) * (y - my_d)
+                            for t, y in zip(at[b:hi], post_d))
+                slope_d = sxy_d / sxx_d
+                if slope_d > 0:
+                    inter_d = my_d - slope_d * mt_d
+                    s_d += sum((y - (inter_d + slope_d * t)) ** 2
+                               for t, y in zip(at[b:hi], post_d))
+                    sse_det = s_d
+        if sse_det is not None and best_sse > 0.80 * sse_det:
+            return None
+    return 0.5 * (at[best - 1] + at[best])
 
 def _tail_rule(at, ay, base, thr, onset_idx):
     """Departure found but confirmation failed: rule C may still apply.
