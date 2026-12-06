@@ -522,7 +522,7 @@ def _refine_rise_onset(at, ay, onset_idx):
                     s_d += sum((y - (inter_d + slope_d * t)) ** 2
                                for t, y in zip(at[b:hi], post_d))
                     sse_det = s_d
-        if sse_det is not None and best_sse > 0.80 * sse_det:
+        if sse_det is not None and best_sse > 0.85 * sse_det:
             return None
     return 0.5 * (at[best - 1] + at[best])
 
